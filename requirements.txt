@@ -1,0 +1,5 @@
+fastapi
+uvicorn[standard]
+ortools
+pydantic
+SQLAlchemy>=2.0,<3.0

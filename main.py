@@ -1,15 +1,20 @@
 from __future__ import annotations
 
+import json
 import math
 import os
+import random
 import threading
 import unicodedata
-from typing import Dict, List, Optional, Tuple
+from datetime import date, datetime
+from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from ortools.sat.python import cp_model
 from pydantic import BaseModel, Field, model_validator
+from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, create_engine
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
 MODE_WEIGHTS: Dict[str, Dict[str, int]] = {
     "equilibre": {"equite": 34, "pref": 33, "prod": 33},
@@ -36,6 +41,51 @@ PART_BLOCS = 0.6
 PART_CHANGEMENTS = 0.4
 
 _SLOTS = threading.BoundedSemaphore(int(os.getenv("MAX_CONCURRENT_SOLVES", "2")))
+
+SQLALCHEMY_DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./planning.db")
+engine = create_engine(SQLALCHEMY_DATABASE_URL, connect_args={"check_same_thread": False})
+SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class PlanningRecord(Base):
+    __tablename__ = "planning_records"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    mode: Mapped[str] = mapped_column(String, default="equilibre")
+    status: Mapped[str] = mapped_column(String, default="faisable")
+    request_payload: Mapped[str] = mapped_column(Text)
+    response_payload: Mapped[str] = mapped_column(Text)
+    metrics_payload: Mapped[str] = mapped_column(Text)
+    week_label: Mapped[str] = mapped_column(String, default="")
+
+    fairness_history: Mapped[List["EmployeeFairnessHistory"]] = relationship(
+        back_populates="planning_record",
+        cascade="all, delete-orphan",
+    )
+
+
+class EmployeeFairnessHistory(Base):
+    __tablename__ = "employee_fairness_history"
+    __table_args__ = (UniqueConstraint("planning_record_id", "employee_name", "week_label", name="uq_employee_week_record"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    planning_record_id: Mapped[int] = mapped_column(ForeignKey("planning_records.id"), index=True)
+    employee_name: Mapped[str] = mapped_column(String, index=True)
+    week_label: Mapped[str] = mapped_column(String, index=True)
+    total_shifts: Mapped[int] = mapped_column(Integer, default=0)
+    fermeture_count: Mapped[int] = mapped_column(Integer, default=0)
+    fairness_index: Mapped[float] = mapped_column(Float, default=0.0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    planning_record: Mapped[PlanningRecord] = relationship(back_populates="fairness_history")
+
+
+Base.metadata.create_all(bind=engine)
 
 
 def _strip(texte: str) -> str:
@@ -104,6 +154,30 @@ class PlanningResponse(BaseModel):
     temps_resolution_s: float = 0.0
     alertes: List[str] = Field(default_factory=list)
     avertissements: List[str] = Field(default_factory=list)
+
+
+class PlanningRecordRead(BaseModel):
+    id: int
+    created_at: datetime
+    mode: str
+    status: str
+    request_payload: Dict[str, Any]
+    response_payload: Dict[str, Any]
+    metrics_payload: Dict[str, Any]
+    week_label: str = ""
+
+    @classmethod
+    def from_db(cls, record: PlanningRecord) -> "PlanningRecordRead":
+        return cls(
+            id=record.id,
+            created_at=record.created_at,
+            mode=record.mode,
+            status=record.status,
+            request_payload=json.loads(record.request_payload or "{}"),
+            response_payload=json.loads(record.response_payload or "{}"),
+            metrics_payload=json.loads(record.metrics_payload or "{}"),
+            week_label=record.week_label,
+        )
 
 
 def prefs_valides(req: PlanningRequest) -> List[Tuple[str, str, str]]:
@@ -266,6 +340,64 @@ def mode_confidence(scores: Dict[str, int]) -> Dict[str, int]:
     return out
 
 
+def _current_week_label() -> str:
+    today = date.today()
+    iso_year, iso_week, _ = today.isocalendar()
+    return f"{iso_year}-W{iso_week:02d}"
+
+
+def _compute_fairness_history(req: PlanningRequest, planning: Dict[str, Dict[str, List[str]]]) -> List[EmployeeFairnessHistory]:
+    employee_stats: Dict[str, Dict[str, int]] = {emp: {"total": 0, "fermeture": 0} for emp in req.employes}
+    for jour, shifts_map in planning.items():
+        for shift_name, assigned in shifts_map.items():
+            for emp in assigned:
+                employee_stats.setdefault(emp, {"total": 0, "fermeture": 0})
+                employee_stats[emp]["total"] += 1
+                if shift_name.casefold() == NOM_FERMETURE:
+                    employee_stats[emp]["fermeture"] += 1
+
+    totals = [entry["total"] for entry in employee_stats.values()]
+    if totals:
+        spread = max(totals) - min(totals)
+        fairness_index = max(0.0, 100.0 - spread * 12.0)
+    else:
+        fairness_index = 100.0
+
+    week_label = _current_week_label()
+    records: List[EmployeeFairnessHistory] = []
+    for emp, stats in employee_stats.items():
+        records.append(
+            EmployeeFairnessHistory(
+                employee_name=emp,
+                week_label=week_label,
+                total_shifts=stats["total"],
+                fermeture_count=stats["fermeture"],
+                fairness_index=float(round(fairness_index, 2)),
+            )
+        )
+    return records
+
+
+def _persist_planning(req: PlanningRequest, response: PlanningResponse) -> None:
+    with SessionLocal() as session:
+        planning_record = PlanningRecord(
+            mode=response.mode_utilise,
+            status=response.statut,
+            request_payload=json.dumps(req.model_dump(mode="json"), ensure_ascii=False),
+            response_payload=json.dumps(response.model_dump(mode="json"), ensure_ascii=False),
+            metrics_payload=json.dumps(response.metriques.model_dump(mode="json"), ensure_ascii=False),
+            week_label=_current_week_label(),
+        )
+        session.add(planning_record)
+        session.flush()
+
+        for history in _compute_fairness_history(req, response.planning):
+            history.planning_record_id = planning_record.id
+            session.add(history)
+
+        session.commit()
+
+
 def resolve_planning(req: PlanningRequest, mode: Optional[str] = None, temps_max: Optional[float] = None) -> PlanningResponse:
     mode_brut = req.mode if mode is None else mode
     mode_norm, mode_connu = normalize_mode(mode_brut)
@@ -286,16 +418,16 @@ def resolve_planning(req: PlanningRequest, mode: Optional[str] = None, temps_max
 
     model = cp_model.CpModel()
 
-    x: Dict[Tuple[int, int, int], cp_model.IntVar] = {}
+    x = [[[None for _ in range(nS)] for _ in range(nJ)] for _ in range(nE)]
     for e in range(nE):
         for j in range(nJ):
             if j in indispo[e]:
                 continue
             for s in range(nS):
-                x[e, j, s] = model.NewBoolVar(f"x_{e}_{j}_{s}")
+                x[e][j][s] = model.NewBoolVar(f"x_{e}_{j}_{s}")
 
     def vars_jour(e: int, j: int) -> List[cp_model.IntVar]:
-        return [x[e, j, s] for s in range(nS) if (e, j, s) in x]
+        return [v for v in x[e][j] if v is not None]
 
     for e in range(nE):
         for j in range(nJ):
@@ -308,7 +440,7 @@ def resolve_planning(req: PlanningRequest, mode: Optional[str] = None, temps_max
     for j, jour in enumerate(jours):
         for s, shift in enumerate(shifts):
             besoin = req.besoins.get(jour, {}).get(shift, 0)
-            presents = [x[e, j, s] for e in range(nE) if (e, j, s) in x]
+            presents = [x[e][j][s] for e in range(nE) if x[e][j][s] is not None]
             if besoin == 0:
                 if presents:
                     model.Add(sum(presents) == 0)
@@ -321,7 +453,8 @@ def resolve_planning(req: PlanningRequest, mode: Optional[str] = None, temps_max
     if req.interdire_fermeture_puis_ouverture and idx_ferm is not None and idx_ouv is not None:
         for e in range(nE):
             for j in range(nJ - 1):
-                a, b = x.get((e, j, idx_ferm)), x.get((e, j + 1, idx_ouv))
+                a = x[e][j][idx_ferm]
+                b = x[e][j + 1][idx_ouv]
                 if a is not None and b is not None:
                     model.AddImplication(a, b.Not())
 
@@ -349,7 +482,7 @@ def resolve_planning(req: PlanningRequest, mode: Optional[str] = None, temps_max
             fermes = []
             for e in range(nE):
                 f = model.NewIntVar(0, nJ, f"ferm_{e}")
-                model.Add(f == sum(x[e, j, idx_ferm] for j in range(nJ) if (e, j, idx_ferm) in x))
+                model.Add(f == sum(x[e][j][idx_ferm] for j in range(nJ) if x[e][j][idx_ferm] is not None))
                 fermes.append(f)
             fmx, fmn = model.NewIntVar(0, nJ, "max_ferm"), model.NewIntVar(0, nJ, "min_ferm")
             model.AddMaxEquality(fmx, fermes)
@@ -371,13 +504,16 @@ def resolve_planning(req: PlanningRequest, mode: Optional[str] = None, temps_max
                 c = model.NewBoolVar(f"chg_{e}_{j}")
                 changements.append(c)
                 for s in range(nS):
-                    a = x.get((e, j - 1, s))
+                    a = x[e][j - 1][s]
                     if a is not None:
-                        model.Add(c >= a - x.get((e, j, s), 0) + sum(vj) - 1)
+                        b = x[e][j][s]
+                        if b is not None:
+                            model.Add(c >= a - b + sum(vj) - 1)
 
     bonus_pref = []
     for emp, jour, shift in prefs_valides(req):
-        var = x.get((emp_idx[emp], jour_idx[jour], shifts.index(shift)))
+        idx_shift = shifts.index(shift)
+        var = x[emp_idx[emp]][jour_idx[jour]][idx_shift]
         if var is not None:
             bonus_pref.append(var)
     nb_prefs = len(bonus_pref)
@@ -415,9 +551,12 @@ def resolve_planning(req: PlanningRequest, mode: Optional[str] = None, temps_max
         raise HTTPException(504, "Aucune solution trouvée dans le temps imparti. Augmente 'temps_max_secondes'.")
 
     planning: Dict[str, Dict[str, List[str]]] = {j: {s: [] for s in shifts} for j in jours}
-    for (e, j, s), var in x.items():
-        if solver.BooleanValue(var):
-            planning[jours[j]][shifts[s]].append(employes[e])
+    for e in range(nE):
+        for j in range(nJ):
+            for s in range(nS):
+                var = x[e][j][s]
+                if var is not None and solver.BooleanValue(var):
+                    planning[jours[j]][shifts[s]].append(employes[e])
 
     alertes = []
     non_couverts = 0
@@ -433,7 +572,7 @@ def resolve_planning(req: PlanningRequest, mode: Optional[str] = None, temps_max
     avertissements = collecter_avertissements(req, mode_brut, mode_connu)
     avertissements += [f"VIOLATION détectée : {err}" for err in verifier_contraintes(req, planning)]
 
-    return PlanningResponse(
+    response = PlanningResponse(
         planning=planning,
         mode_utilise=mode_norm,
         statut="optimal" if status == cp_model.OPTIMAL else "faisable",
@@ -451,6 +590,7 @@ def resolve_planning(req: PlanningRequest, mode: Optional[str] = None, temps_max
             details_ecarts=details,
         ),
     )
+    return response
 
 
 app = FastAPI()
@@ -465,12 +605,88 @@ app.add_middleware(
 )
 
 
+@app.on_event("startup")
+def startup_event() -> None:
+    Base.metadata.create_all(bind=engine)
+
+
 @app.post("/generate-planning", response_model=PlanningResponse)
 def generate_planning(request: PlanningRequest) -> PlanningResponse:
-    return resolve_planning(request)
+    response = resolve_planning(request)
+    _persist_planning(request, response)
+    return response
+
+
+@app.get("/historique-plannings", response_model=List[PlanningRecordRead])
+def historique_plannings(
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> List[PlanningRecordRead]:
+    with SessionLocal() as session:
+        rows = (
+            session.query(PlanningRecord)
+            .order_by(PlanningRecord.created_at.desc())
+            .offset(offset)
+            .limit(limit)
+            .all()
+        )
+        return [PlanningRecordRead.from_db(record) for record in rows]
 
 
 @app.post("/generate-planning/compare", response_model=Dict[str, PlanningResponse])
 def compare_modes(request: PlanningRequest) -> Dict[str, PlanningResponse]:
     budget = request.temps_max_secondes / len(MODES)
-    return {m: resolve_planning(request, mode=m, temps_max=budget) for m in MODES}
+    results: Dict[str, PlanningResponse] = {}
+    for mode in MODES:
+        result = resolve_planning(request, mode=mode, temps_max=budget)
+        _persist_planning(request, result)
+        results[mode] = result
+    return results
+
+
+def run_demo_modes() -> None:
+    employes = ["Alice", "Bob", "Charlie", "David", "Emma", "Fabien"]
+    jours = ["Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi"]
+    shifts = ["Ouverture", "Fermeture"]
+    rng = random.Random(42)
+
+    indisponibilites = {
+        employe: [rng.choice(jours)] for employe in rng.sample(employes, 2)
+    }
+    preferences = {
+        employe: {rng.choice(jours): rng.choice(shifts)}
+        for employe in employes
+        if rng.random() > 0.4
+    }
+
+    print("--- SCÉNARIO DE DÉMONSTRATION ---")
+    print(json.dumps(
+        {"indisponibilites": indisponibilites, "preferences": preferences},
+        indent=2,
+        ensure_ascii=False,
+    ))
+    print("=" * 50)
+
+    for mode in ("equitable", "preferences", "productif", "equilibre"):
+        print(f"\nTEST DU MODE : {mode.upper()}...")
+        request = PlanningRequest(
+            employes=employes,
+            jours=jours,
+            shifts=shifts,
+            besoins={jour: {shift: 2 for shift in shifts} for jour in jours},
+            preferences=preferences,
+            indisponibilites=indisponibilites,
+            mode=mode,
+        )
+        try:
+            response = resolve_planning(request)
+            _persist_planning(request, response)
+            print("Réussite.")
+            print(json.dumps(response.model_dump(mode="json"), indent=2, ensure_ascii=False))
+        except HTTPException as exc:
+            print(f"Échec HTTP {exc.status_code} : {exc.detail}")
+        print("=" * 50)
+
+
+if __name__ == "__main__":
+    run_demo_modes()
